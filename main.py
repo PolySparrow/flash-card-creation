@@ -5,7 +5,7 @@ from typing import List, Dict, Set
 from bs4 import BeautifulSoup
 from pathlib import Path
 import glob
-
+import hashlib
 
 MAX_ANSWERS = 12
 
@@ -279,7 +279,7 @@ def detect_source(html_content: str) -> str:
 def normalize_text(text: str) -> str:
     text = re.sub(r"\s+", " ", text.strip().lower())
     text = re.sub(r"[^\w\s]", "", text)
-    return text[:200]
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def reorder_answers_for_anki(
