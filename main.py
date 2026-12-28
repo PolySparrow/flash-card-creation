@@ -1,114 +1,288 @@
 import csv
-import re
 import email
-from typing import List, Dict, Set
-from bs4 import BeautifulSoup
-from pathlib import Path
 import glob
 import hashlib
+import re
+from pathlib import Path
+from typing import Dict, List, Set
+
 
 MAX_ANSWERS = 12
+DEFAULT_OUTPUT_CSV = "anthropic_ccar_f.csv"
+DEFAULT_OUTPUT_SUMMARY = "anthropic_ccar_f_summary.txt"
 
 
 # ---------------------------------------------------------------------------
-# ExamTopics parsers
+# General text utilities
 # ---------------------------------------------------------------------------
 
 
-def scrape_examtopics_page(html_content: str, source_file: str = "") -> List[Dict]:
+def clean_text(text: str) -> str:
+    """Normalize whitespace while preserving readable punctuation."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_text(text: str) -> str:
+    """Create a stable hash used for duplicate detection."""
+    normalized = clean_text(text).lower()
+    normalized = re.sub(r"[^\w\s]", "", normalized)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def natural_sort_key(filepath: str):
+    """Sort filenames naturally, e.g. PAGE_2 before PAGE_10."""
+    name = Path(filepath).name.lower()
+    return [
+        int(part) if part.isdigit() else part
+        for part in re.split(r"(\d+)", name)
+    ]
+
+
+def exam_tags(source_file: str, html_content: str) -> str:
+    """Return useful tags based on the page content and filename."""
+    lower_content = html_content.lower()
+    lower_file = source_file.lower()
+
+    tags = ["examtopics"]
+
+    if "anthropic" in lower_content or "ccar-f" in lower_content:
+        tags.extend(["anthropic", "ccar-f"])
+    elif "snowpro" in lower_content or "snowflake" in lower_content:
+        tags.extend(["snowflake", "snowpro"])
+    else:
+        tags.append("exam")
+
+    if "page_" in lower_file:
+        tags.append("multi-page")
+
+    return " ".join(tags)
+
+
+# ---------------------------------------------------------------------------
+# File reading
+# ---------------------------------------------------------------------------
+
+
+def read_html_file(filepath: str) -> str:
+    """
+    Read HTML or MHTML files and return the HTML document as text.
+    """
+    with open(filepath, "rb") as file:
+        raw = file.read()
+
+    is_mhtml = raw[:5] == b"From " or b"MIME-Version:" in raw[:500]
+
+    if is_mhtml:
+        message = email.message_from_bytes(raw)
+
+        for part in message.walk():
+            if part.get_content_type() != "text/html":
+                continue
+
+            payload = part.get_payload(decode=True)
+
+            if payload is None:
+                continue
+
+            charset = part.get_content_charset() or "utf-8"
+
+            try:
+                return payload.decode(charset, errors="replace")
+            except LookupError:
+                return payload.decode("utf-8", errors="replace")
+
+        return raw.decode("utf-8", errors="replace")
+
+    return raw.decode("utf-8", errors="replace")
+
+
+def detect_source(html_content: str) -> str:
+    """Identify the supported page format."""
+    if "result-pane--question-result-pane--" in html_content:
+        return "udemy"
+
+    if "exam-question-card" in html_content:
+        return "examtopics"
+
+    return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# ExamTopics parser
+# ---------------------------------------------------------------------------
+
+
+def extract_question_text(card) -> str:
+    """Extract and clean the question text from an ExamTopics card."""
+    question_element = card.find("p", class_="card-text")
+
+    if not question_element:
+        choices_container = card.find(
+            "div",
+            class_="question-choices-container",
+        )
+
+        if choices_container:
+            question_element = choices_container.find_previous_sibling(
+                ["p", "div"]
+            )
+
+    if not question_element:
+        question_element = card.find("p")
+
+    if not question_element:
+        return ""
+
+    text = question_element.get_text(separator=" ", strip=True)
+    text = clean_text(text)
+
+    text = re.sub(
+        r"^Question\s*#?\d+:?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    text = re.sub(
+        r"^Topic\s+\d+:?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    return clean_text(text)
+
+
+def extract_examtopics_answers(card) -> Dict[str, List[str]]:
+    """Extract all answers and marked correct answers."""
+    all_answers: List[str] = []
+    correct_answers: List[str] = []
+
+    choices_container = card.find(
+        "div",
+        class_="question-choices-container",
+    )
+
+    if not choices_container:
+        return {
+            "all_answers": [],
+            "correct_answers": [],
+        }
+
+    choice_items = choices_container.find_all(
+        "li",
+        class_="multi-choice-item",
+    )
+
+    for item in choice_items:
+        answer_copy = item
+
+        letter_span = answer_copy.find(
+            "span",
+            class_="multi-choice-letter",
+        )
+
+        if letter_span:
+            letter_span.decompose()
+
+        for badge in answer_copy.find_all("span", class_="badge"):
+            badge.decompose()
+
+        answer_text = answer_copy.get_text(
+            separator=" ",
+            strip=True,
+        )
+        answer_text = clean_text(answer_text)
+
+        if len(answer_text) < 2:
+            continue
+
+        all_answers.append(answer_text)
+
+        item_classes = item.get("class", [])
+
+        if (
+            "correct-choice" in item_classes
+            or "correct-hidden" in item_classes
+        ):
+            correct_answers.append(answer_text)
+
+    return {
+        "all_answers": all_answers,
+        "correct_answers": correct_answers,
+    }
+
+
+def scrape_examtopics_page(
+    html_content: str,
+    source_file: str = "",
+) -> List[Dict]:
+    """Extract questions from an ExamTopics HTML page."""
+    from bs4 import BeautifulSoup
+
     soup = BeautifulSoup(html_content, "html.parser")
-    questions = []
+    questions: List[Dict] = []
 
-    question_cards = soup.find_all("div", class_="card exam-question-card")
-    print(f"  Found {len(question_cards)} question cards in {source_file}")
+    question_cards = soup.find_all(
+        "div",
+        class_="card exam-question-card",
+    )
 
-    for idx, card in enumerate(question_cards, 1):
+    print(
+        f"  Found {len(question_cards)} question cards "
+        f"in {source_file}"
+    )
+
+    tags = exam_tags(source_file, html_content)
+
+    for index, card in enumerate(question_cards, 1):
         try:
             question_text = extract_question_text(card)
+
             if not question_text or len(question_text) < 10:
+                print(
+                    f"    Question {index}: "
+                    "question text missing or too short"
+                )
                 continue
 
-            answer_data = extract_answers(card)
-            if not answer_data or not answer_data["all_answers"]:
-                continue
+            answer_data = extract_examtopics_answers(card)
 
             all_answers = answer_data["all_answers"]
             correct_answers = answer_data["correct_answers"]
 
-            if not correct_answers:
-                correct_answers = [all_answers[0]]
+            if not all_answers:
+                print(
+                    f"    Question {index}: no answers found, skipping"
+                )
+                continue
 
-            is_multiple = len(correct_answers) > 1
+            if not correct_answers:
+                print(
+                    f"    Question {index}: no marked correct answer; "
+                    "defaulting to first answer"
+                )
+                correct_answers = [all_answers[0]]
 
             questions.append(
                 {
                     "question": question_text,
                     "all_answers": all_answers,
                     "correct_answers": correct_answers,
-                    "is_multiple": is_multiple,
+                    "is_multiple": len(correct_answers) > 1,
                     "answer_explanations": {},
-                    "explanation": "",  # ExamTopics has no explanations
-                    "tags": "snowpro-advanced-architect examtopics",
+                    "explanation": "",
+                    "tags": tags,
                     "source_file": source_file,
                 }
             )
 
-        except Exception as e:
-            print(f"    Question {idx}: Error - {e}")
-            continue
+        except Exception as error:
+            print(
+                f"    Question {index}: extraction error: {error}"
+            )
 
     return questions
-
-
-def extract_question_text(card) -> str:
-    question_elem = card.find("p", class_="card-text")
-
-    if not question_elem:
-        choices_container = card.find("div", class_="question-choices-container")
-        if choices_container:
-            question_elem = choices_container.find_previous_sibling(["p", "div"])
-
-    if not question_elem:
-        question_elem = card.find("p")
-
-    if question_elem:
-        text = question_elem.get_text(strip=True)
-        text = re.sub(r"^Question\s*#?\d+:?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"^Topic\s+\d+:?\s*", "", text, flags=re.IGNORECASE)
-        return text
-
-    return ""
-
-
-def extract_answers(card) -> Dict:
-    all_answers = []
-    correct_answers = []
-
-    choices_container = card.find("div", class_="question-choices-container")
-    if not choices_container:
-        return {"all_answers": [], "correct_answers": []}
-
-    choice_items = choices_container.find_all("li", class_="multi-choice-item")
-
-    for item in choice_items:
-        letter_span = item.find("span", class_="multi-choice-letter")
-        if letter_span:
-            letter_span.decompose()
-
-        for badge in item.find_all("span", class_="badge"):
-            badge.decompose()
-
-        ans_text = item.get_text(strip=True)
-        if not ans_text or len(ans_text) < 2:
-            continue
-
-        all_answers.append(ans_text)
-
-        item_classes = item.get("class", [])
-        if "correct-choice" in item_classes or "correct-hidden" in item_classes:
-            correct_answers.append(ans_text)
-
-    return {"all_answers": all_answers, "correct_answers": correct_answers}
 
 
 # ---------------------------------------------------------------------------
@@ -116,235 +290,319 @@ def extract_answers(card) -> Dict:
 # ---------------------------------------------------------------------------
 
 
-def scrape_udemy_page(html_content: str, source_file: str = "") -> List[Dict]:
-    """
-    Extract questions from a Udemy practice-test results HTML page.
+def scrape_udemy_page(
+    html_content: str,
+    source_file: str = "",
+) -> List[Dict]:
+    """Extract questions from a Udemy practice-test results page."""
+    from bs4 import BeautifulSoup
 
-    Structure:
-      <div class="result-pane--question-result-pane--...">
-        <div id="question-prompt">                            <- question text
-        <div class="result-pane--answer-result-pane--...">   <- one per answer
-          <div class="answer-result-pane--answer-correct--...">  <- correct wrapper
-          OR
-          <div class="answer-result-pane--answer-skipped--...">  <- other wrapper
-            <div id="answer-text">                           <- answer text
-            <div id="question-explanation">                  <- per-answer explanation
-        <div id="overall-explanation">                       <- overall explanation
-    """
     soup = BeautifulSoup(html_content, "html.parser")
-    questions = []
+    questions: List[Dict] = []
 
     question_blocks = soup.find_all(
-        "div", class_=lambda c: c and "result-pane--question-result-pane--" in c
+        "div",
+        class_=lambda value: (
+            value
+            and "result-pane--question-result-pane--" in value
+        ),
     )
 
-    print(f"  Found {len(question_blocks)} question blocks in {source_file}")
+    print(
+        f"  Found {len(question_blocks)} question blocks "
+        f"in {source_file}"
+    )
 
-    for idx, block in enumerate(question_blocks, 1):
+    for index, block in enumerate(question_blocks, 1):
         try:
-            # --- Question text ---
-            question_prompt = block.find(id="question-prompt")
-            if not question_prompt:
-                print(f"    Question {idx}: No question prompt found, skipping")
+            prompt = block.find(id="question-prompt")
+
+            if not prompt:
+                print(
+                    f"    Question {index}: "
+                    "no question prompt found"
+                )
                 continue
 
-            question_text = question_prompt.get_text(separator=" ", strip=True)
-            question_text = re.sub(r"\s+", " ", question_text).strip()
-            if not question_text or len(question_text) < 10:
+            question_text = prompt.get_text(
+                separator=" ",
+                strip=True,
+            )
+            question_text = clean_text(question_text)
+
+            if len(question_text) < 10:
                 continue
 
-            # --- Answers + per-answer explanations ---
             all_answers: List[str] = []
             correct_answers: List[str] = []
             answer_explanations: Dict[str, str] = {}
 
             answer_panes = block.find_all(
                 "div",
-                class_=lambda c: c and "result-pane--answer-result-pane--" in c,
+                class_=lambda value: (
+                    value
+                    and "result-pane--answer-result-pane--" in value
+                ),
             )
 
             for pane in answer_panes:
-                answer_text_div = pane.find(id="answer-text")
-                if not answer_text_div:
+                answer_element = pane.find(id="answer-text")
+
+                if not answer_element:
                     continue
 
-                ans_text = answer_text_div.get_text(separator=" ", strip=True)
-                ans_text = re.sub(r"\s+", " ", ans_text).strip()
-                if not ans_text or len(ans_text) < 2:
-                    continue
-
-                all_answers.append(ans_text)
-
-                is_correct = bool(
-                    pane.find(
-                        "div",
-                        class_=lambda c: c
-                        and "answer-result-pane--answer-correct--" in c,
-                    )
+                answer_text = answer_element.get_text(
+                    separator=" ",
+                    strip=True,
                 )
-                if is_correct:
-                    correct_answers.append(ans_text)
+                answer_text = clean_text(answer_text)
 
-                # Per-answer explanation (id="question-explanation")
-                explanation_div = pane.find(id="question-explanation")
-                if explanation_div:
-                    explanation_text = explanation_div.get_text(
-                        separator=" ", strip=True
+                if len(answer_text) < 2:
+                    continue
+
+                all_answers.append(answer_text)
+
+                correct_wrapper = pane.find(
+                    "div",
+                    class_=lambda value: (
+                        value
+                        and "answer-result-pane--answer-correct--"
+                        in value
+                    ),
+                )
+
+                if correct_wrapper:
+                    correct_answers.append(answer_text)
+
+                explanation_element = pane.find(
+                    id="question-explanation",
+                )
+
+                if explanation_element:
+                    explanation_text = explanation_element.get_text(
+                        separator=" ",
+                        strip=True,
                     )
-                    explanation_text = re.sub(
-                        r"\s+", " ", explanation_text
-                    ).strip()
+                    explanation_text = clean_text(explanation_text)
+
                     if explanation_text:
-                        answer_explanations[ans_text] = explanation_text
+                        answer_explanations[answer_text] = (
+                            explanation_text
+                        )
 
             if not all_answers:
-                print(f"    Question {idx}: No answers found, skipping")
+                print(
+                    f"    Question {index}: "
+                    "no answers found, skipping"
+                )
                 continue
 
             if not correct_answers:
                 print(
-                    f"    Question {idx}: No correct answer found, defaulting to first"
+                    f"    Question {index}: no correct answer found; "
+                    "defaulting to first answer"
                 )
                 correct_answers = [all_answers[0]]
 
-            # --- Overall explanation ---
             overall_explanation = ""
-            overall_div = block.find(id="overall-explanation")
-            if overall_div:
-                overall_explanation = overall_div.get_text(
-                    separator=" ", strip=True
+            overall_element = block.find(id="overall-explanation")
+
+            if overall_element:
+                overall_explanation = overall_element.get_text(
+                    separator=" ",
+                    strip=True,
                 )
-                overall_explanation = re.sub(
-                    r"\s+", " ", overall_explanation
-                ).strip()
+                overall_explanation = clean_text(
+                    overall_explanation
+                )
 
-            combined_explanation = (
-                f"OVERALL: {overall_explanation}" if overall_explanation else ""
-            )
+            explanation = ""
 
-            is_multiple = len(correct_answers) > 1
+            if overall_explanation:
+                explanation = f"OVERALL: {overall_explanation}"
 
             questions.append(
                 {
                     "question": question_text,
                     "all_answers": all_answers,
                     "correct_answers": correct_answers,
-                    "is_multiple": is_multiple,
+                    "is_multiple": len(correct_answers) > 1,
                     "answer_explanations": answer_explanations,
-                    "explanation": combined_explanation,
+                    "explanation": explanation,
                     "tags": "udemy",
                     "source_file": source_file,
                 }
             )
 
-        except Exception as e:
-            print(f"    Question {idx}: Error - {e}")
-            continue
+        except Exception as error:
+            print(
+                f"    Question {index}: extraction error: {error}"
+            )
 
     return questions
 
 
 # ---------------------------------------------------------------------------
-# Shared utilities
+# Question processing
 # ---------------------------------------------------------------------------
 
 
-def read_html_file(filepath: str) -> str:
-    """Read HTML or MHTML files, returning the HTML content as a string."""
-    with open(filepath, "rb") as f:
-        raw = f.read()
-
-    # Detect MHTML by checking for MIME headers
-    if raw[:5] == b"From " or b"MIME-Version:" in raw[:500]:
-        msg = email.message_from_bytes(raw)
-        for part in msg.walk():
-            if part.get_content_type() == "text/html":
-                payload = part.get_payload(decode=True)  # handles base64 & QP
-                charset = part.get_content_charset() or "utf-8"
-                return payload.decode(charset, errors="replace")
-        # Fallback: decode the whole thing
-        return raw.decode("utf-8", errors="replace")
-
-    return raw.decode("utf-8", errors="replace")
-
-
-def detect_source(html_content: str) -> str:
-    if "result-pane--question-result-pane--" in html_content:
-        return "udemy"
-    if "exam-question-card" in html_content:
-        return "examtopics"
-    return "examtopics"
-
-
-def normalize_text(text: str) -> str:
-    text = re.sub(r"\s+", " ", text.strip().lower())
-    text = re.sub(r"[^\w\s]", "", text)
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def reorder_answers_for_anki(
-    all_answers: List[str], correct_answers: List[str]
-) -> List[str]:
-    if len(all_answers) <= MAX_ANSWERS:
-        return all_answers
-
-    correct = [a for a in all_answers if a in correct_answers]
-    wrong = [a for a in all_answers if a not in correct_answers]
-    slots_remaining = MAX_ANSWERS - len(correct)
-
-    if slots_remaining < 0:
-        print(
-            f"    Warning: Question has {len(correct)} correct answers,"
-            f" truncating to {MAX_ANSWERS}"
-        )
-        return correct[:MAX_ANSWERS]
-
-    return correct + wrong[:slots_remaining]
-
-
 def scrape_from_files(html_files: List[str]) -> List[Dict]:
-    all_questions = []
+    """Read, parse, and deduplicate questions from all input files."""
+    all_questions: List[Dict] = []
     seen_questions: Set[str] = set()
 
-    print(f"\n{'='*60}")
-    print(f"Processing {len(html_files)} HTML file(s)")
-    print(f"{'='*60}\n")
+    print("\n" + "=" * 70)
+    print(f"Processing {len(html_files)} input file(s)")
+    print("=" * 70)
 
-    for html_file in html_files:
-        print(f"Processing: {html_file}")
+    for html_file in sorted(html_files, key=natural_sort_key):
+        print(f"\nProcessing: {html_file}")
 
         try:
             html_content = read_html_file(html_file)
-
             source = detect_source(html_content)
+
             print(f"  Detected format: {source}")
 
             if source == "udemy":
-                questions = scrape_udemy_page(html_content, Path(html_file).name)
-            else:
+                questions = scrape_udemy_page(
+                    html_content,
+                    Path(html_file).name,
+                )
+            elif source == "examtopics":
                 questions = scrape_examtopics_page(
-                    html_content, Path(html_file).name
+                    html_content,
+                    Path(html_file).name,
+                )
+            else:
+                print(
+                    "  Unsupported or unrecognized HTML format; "
+                    "skipping"
+                )
+                continue
+
+            unique_questions: List[Dict] = []
+            duplicate_count = 0
+
+            for question in questions:
+                key = normalize_text(question["question"])
+
+                if key in seen_questions:
+                    duplicate_count += 1
+                    continue
+
+                seen_questions.add(key)
+                unique_questions.append(question)
+
+            if duplicate_count:
+                print(
+                    f"  Removed {duplicate_count} duplicate question(s)"
                 )
 
-            before_dedup = len(questions)
-            unique_questions = []
-            for q in questions:
-                key = normalize_text(q["question"])
-                if key not in seen_questions:
-                    seen_questions.add(key)
-                    unique_questions.append(q)
-
-            duplicates = before_dedup - len(unique_questions)
-            if duplicates > 0:
-                print(f"    Removed {duplicates} duplicate(s)")
-
             all_questions.extend(unique_questions)
-            print(f"  Added {len(unique_questions)} unique questions")
 
-        except Exception as e:
-            print(f"  Error processing {html_file}: {e}")
+            print(
+                f"  Added {len(unique_questions)} unique question(s)"
+            )
+
+        except Exception as error:
+            print(f"  Error processing {html_file}: {error}")
 
     return all_questions
+
+
+def reorder_answers_for_anki(
+    all_answers: List[str],
+    correct_answers: List[str],
+) -> List[str]:
+    """
+    Keep all correct answers and fill remaining slots with wrong answers.
+    """
+    if len(all_answers) <= MAX_ANSWERS:
+        return all_answers
+
+    correct = [
+        answer for answer in all_answers
+        if answer in correct_answers
+    ]
+
+    incorrect = [
+        answer for answer in all_answers
+        if answer not in correct_answers
+    ]
+
+    remaining_slots = MAX_ANSWERS - len(correct)
+
+    if remaining_slots < 0:
+        print(
+            "  Warning: more correct answers than available Anki slots; "
+            f"truncating to {MAX_ANSWERS}"
+        )
+        return correct[:MAX_ANSWERS]
+
+    return correct + incorrect[:remaining_slots]
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+def validate_questions(questions: List[Dict]) -> None:
+    """Print warnings for malformed or suspicious extracted questions."""
+    print("\n" + "=" * 70)
+    print("VALIDATION")
+    print("=" * 70)
+
+    warning_count = 0
+
+    for index, question in enumerate(questions, 1):
+        question_text = question.get("question", "")
+        all_answers = question.get("all_answers", [])
+        correct_answers = question.get("correct_answers", [])
+
+        if len(question_text) < 10:
+            print(
+                f"  Warning: question {index} has very little text"
+            )
+            warning_count += 1
+
+        if not all_answers:
+            print(
+                f"  Warning: question {index} has no answers"
+            )
+            warning_count += 1
+
+        if not correct_answers:
+            print(
+                f"  Warning: question {index} has no correct answers"
+            )
+            warning_count += 1
+
+        missing_answers = [
+            answer for answer in correct_answers
+            if answer not in all_answers
+        ]
+
+        if missing_answers:
+            print(
+                f"  Warning: question {index} has correct answers "
+                f"missing from its answer list: {missing_answers}"
+            )
+            warning_count += 1
+
+        if len(all_answers) > MAX_ANSWERS:
+            print(
+                f"  Note: question {index} has "
+                f"{len(all_answers)} answers; it will be reduced to "
+                f"{MAX_ANSWERS}"
+            )
+
+    if warning_count == 0:
+        print("  No validation warnings found.")
+
+    print(f"  Total questions: {len(questions)}")
 
 
 # ---------------------------------------------------------------------------
@@ -353,22 +611,37 @@ def scrape_from_files(html_files: List[str]) -> List[Dict]:
 
 
 def create_anki_csv(
-    questions: List[Dict], output_file: str = "examtopics_deck.csv"
-):
-    answer_fields = [f"Q_{i}" for i in range(1, MAX_ANSWERS + 1)]
-    explanation_fields = [f"E_{i}" for i in range(1, MAX_ANSWERS + 1)]
+    questions: List[Dict],
+    output_file: str = DEFAULT_OUTPUT_CSV,
+) -> None:
+    """Write extracted questions in the expected Anki CSV format."""
+    answer_fields = [
+        f"Q_{index}"
+        for index in range(1, MAX_ANSWERS + 1)
+    ]
 
-    with open(output_file, "w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
+    explanation_fields = [
+        f"E_{index}"
+        for index in range(1, MAX_ANSWERS + 1)
+    ]
+
+    with open(
+        output_file,
+        "w",
+        encoding="utf-8",
+        newline="",
+    ) as file:
+        writer = csv.writer(file)
+
         writer.writerow(
             [
-                "Question",           # Field 1
-                "QType",              # Field 2  (1=multiple, 2=single)
-                "Answers",            # Field 3  (e.g. "1 0 0 1 0 ...")
-                *answer_fields,       # Fields 4-15  (Q_1 ... Q_12)
-                *explanation_fields,  # Fields 16-27 (E_1 ... E_12)
-                "Explanation",        # Field 28 (overall)
-                "Tags",               # Field 29
+                "Question",
+                "QType",
+                "Answers",
+                *answer_fields,
+                *explanation_fields,
+                "Explanation",
+                "Tags",
             ]
         )
 
@@ -376,205 +649,300 @@ def create_anki_csv(
         multiple_count = 0
         truncated_count = 0
 
-        for q in questions:
-            question = q["question"]
-            all_answers = q["all_answers"]
-            correct_answers = q["correct_answers"]
-            answer_explanations = q.get("answer_explanations", {})
-            is_multiple = q["is_multiple"]
-            explanation = q.get("explanation", "")
-            tags = q.get("tags", "")
+        for question_data in questions:
+            question_text = question_data["question"]
+            all_answers = list(question_data["all_answers"])
+            correct_answers = question_data["correct_answers"]
+            answer_explanations = question_data.get(
+                "answer_explanations",
+                {},
+            )
+            explanation = question_data.get("explanation", "")
+            tags = question_data.get("tags", "")
 
             if len(all_answers) > MAX_ANSWERS:
-                all_answers = reorder_answers_for_anki(all_answers, correct_answers)
+                all_answers = reorder_answers_for_anki(
+                    all_answers,
+                    correct_answers,
+                )
                 truncated_count += 1
 
+            is_multiple = len(correct_answers) > 1
+
             if is_multiple:
-                question = f"[SELECT {len(correct_answers)}] {question}"
-                tags += " multiple-answer"
+                question_text = (
+                    f"[SELECT {len(correct_answers)}] "
+                    f"{question_text}"
+                )
+                tags = f"{tags} multiple-answer"
                 multiple_count += 1
             else:
                 single_count += 1
 
             answer_flags = [
-                "1" if ans in correct_answers else "0"
-                for ans in all_answers[:MAX_ANSWERS]
+                "1" if answer in correct_answers else "0"
+                for answer in all_answers[:MAX_ANSWERS]
             ]
+
             answer_string = " ".join(answer_flags)
 
-            qtype = "1" if is_multiple else "2"
-
-            ans_cells = [
-                all_answers[i] if i < len(all_answers) else ""
-                for i in range(MAX_ANSWERS)
-            ]
-            exp_cells = [
-                answer_explanations.get(all_answers[i], "")
-                if i < len(all_answers)
+            answer_cells = [
+                all_answers[index]
+                if index < len(all_answers)
                 else ""
-                for i in range(MAX_ANSWERS)
+                for index in range(MAX_ANSWERS)
+            ]
+
+            explanation_cells = [
+                answer_explanations.get(
+                    all_answers[index],
+                    "",
+                )
+                if index < len(all_answers)
+                else ""
+                for index in range(MAX_ANSWERS)
             ]
 
             row = [
-                question,
-                qtype,
+                question_text,
+                "1" if is_multiple else "2",
                 answer_string,
-                *ans_cells,
-                *exp_cells,
+                *answer_cells,
+                *explanation_cells,
                 explanation,
                 tags,
             ]
+
             writer.writerow(row)
 
-        print(f"\n{'='*60}")
-        print(f"Created {len(questions)} unique cards in {output_file}")
-        print(f"  - Single answer questions:           {single_count}")
-        print(f"  - Multiple answer questions:         {multiple_count}")
-        if truncated_count > 0:
-            print(
-                f"  - Questions with >{MAX_ANSWERS} choices (reordered):"
-                f" {truncated_count}"
-            )
-        print(f"{'='*60}")
+    print("\n" + "=" * 70)
+    print(f"Created {len(questions)} Anki cards")
+    print(f"Output file: {output_file}")
+    print(f"Single-answer questions: {single_count}")
+    print(f"Multiple-answer questions: {multiple_count}")
+    print(f"Questions truncated to {MAX_ANSWERS} answers: "
+          f"{truncated_count}")
+    print("=" * 70)
 
 
 # ---------------------------------------------------------------------------
-# Review / preview helpers
+# Preview and summary export
 # ---------------------------------------------------------------------------
 
 
-def preview_questions(questions: List[Dict], count: int = 3):
-    print("\n" + "=" * 60)
-    print("PREVIEW OF EXTRACTED QUESTIONS")
-    print("=" * 60)
+def preview_questions(
+    questions: List[Dict],
+    count: int = 3,
+) -> None:
+    """Print a short preview of extracted questions."""
+    print("\n" + "=" * 70)
+    print("PREVIEW")
+    print("=" * 70)
 
-    for i, q in enumerate(questions[:count], 1):
-        print(f"\n--- Question {i} ---")
-        print(f"Source: {q.get('source_file', 'Unknown')}")
-        print(f"Type: {'MULTIPLE CHOICE' if q['is_multiple'] else 'SINGLE CHOICE'}")
-        print(
-            f"Q: {q['question'][:200]}"
-            f"{'...' if len(q['question']) > 200 else ''}"
+    for index, question in enumerate(questions[:count], 1):
+        question_type = (
+            "MULTIPLE CHOICE"
+            if question["is_multiple"]
+            else "SINGLE CHOICE"
         )
-        print(f"\nAnswers ({len(q['all_answers'])} total):")
-        answer_explanations = q.get("answer_explanations", {})
-        for j, ans in enumerate(q["all_answers"], 1):
-            marker = ">>>" if ans in q["correct_answers"] else "   "
-            print(
-                f"  {marker} {chr(64+j)}. {ans[:100]}"
-                f"{'...' if len(ans) > 100 else ''}"
+
+        print(f"\n--- Question {index} ---")
+        print(f"Source: {question.get('source_file', 'Unknown')}")
+        print(f"Type: {question_type}")
+        print(f"Q: {question['question']}")
+
+        print(
+            f"\nAnswers ({len(question['all_answers'])} total):"
+        )
+
+        answer_explanations = question.get(
+            "answer_explanations",
+            {},
+        )
+
+        for answer_index, answer in enumerate(
+            question["all_answers"],
+            1,
+        ):
+            marker = (
+                "CORRECT"
+                if answer in question["correct_answers"]
+                else "       "
             )
-            exp = answer_explanations.get(ans, "")
-            if exp:
-                print(
-                    f"         -> {exp[:120]}"
-                    f"{'...' if len(exp) > 120 else ''}"
-                )
-        print(f"\nCorrect answers: {len(q['correct_answers'])}")
-        if q.get("explanation"):
+
             print(
-                f"\nExplanation: {q['explanation'][:300]}"
-                f"{'...' if len(q['explanation']) > 300 else ''}"
+                f"  {marker} "
+                f"{answer_index}. {answer}"
+            )
+
+            answer_explanation = answer_explanations.get(
+                answer,
+                "",
+            )
+
+            if answer_explanation:
+                print(
+                    f"           Explanation: "
+                    f"{answer_explanation}"
+                )
+
+        print(
+            f"\nCorrect answers: "
+            f"{len(question['correct_answers'])}"
+        )
+
+        if question.get("explanation"):
+            print(
+                f"Overall explanation: "
+                f"{question['explanation']}"
             )
 
 
 def export_summary(
-    questions: List[Dict], output_file: str = "questions_summary.txt"
-):
-    with open(output_file, "w", encoding="utf-8") as f:
-        f.write(f"Total Questions: {len(questions)}\n")
-        f.write("=" * 80 + "\n\n")
+    questions: List[Dict],
+    output_file: str = DEFAULT_OUTPUT_SUMMARY,
+) -> None:
+    """Export a human-readable review file."""
+    with open(
+        output_file,
+        "w",
+        encoding="utf-8",
+    ) as file:
+        file.write(f"Total Questions: {len(questions)}\n")
+        file.write("=" * 80 + "\n\n")
 
-        for i, q in enumerate(questions, 1):
-            f.write(
-                f"Question {i} (from {q.get('source_file', 'Unknown')}):\n"
+        for index, question in enumerate(questions, 1):
+            question_type = (
+                "MULTIPLE"
+                if question["is_multiple"]
+                else "SINGLE"
             )
-            f.write(f"Type: {'MULTIPLE' if q['is_multiple'] else 'SINGLE'}\n")
-            f.write(f"{q['question']}\n\n")
 
-            answer_explanations = q.get("answer_explanations", {})
-            for j, ans in enumerate(q["all_answers"], 1):
-                marker = "[+]" if ans in q["correct_answers"] else "[ ]"
-                f.write(f"  {marker} {chr(64+j)}. {ans}\n")
-                exp = answer_explanations.get(ans, "")
-                if exp:
-                    f.write(f"       -> {exp}\n")
+            file.write(
+                f"Question {index} "
+                f"(from {question.get('source_file', 'Unknown')}):\n"
+            )
+            file.write(f"Type: {question_type}\n")
+            file.write(f"{question['question']}\n\n")
 
-            if q.get("explanation"):
-                f.write(f"\nExplanation:\n{q['explanation']}\n")
+            answer_explanations = question.get(
+                "answer_explanations",
+                {},
+            )
 
-            f.write("\n" + "-" * 80 + "\n\n")
+            for answer_index, answer in enumerate(
+                question["all_answers"],
+                1,
+            ):
+                marker = (
+                    "[+]"
+                    if answer in question["correct_answers"]
+                    else "[ ]"
+                )
+
+                file.write(
+                    f"  {marker} {answer_index}. {answer}\n"
+                )
+
+                answer_explanation = answer_explanations.get(
+                    answer,
+                    "",
+                )
+
+                if answer_explanation:
+                    file.write(
+                        f"       Explanation: "
+                        f"{answer_explanation}\n"
+                    )
+
+            if question.get("explanation"):
+                file.write(
+                    f"\nOverall explanation:\n"
+                    f"{question['explanation']}\n"
+                )
+
+            file.write("\n" + "-" * 80 + "\n\n")
 
     print(f"Summary exported to {output_file}")
 
 
+# ---------------------------------------------------------------------------
+# Input file discovery
+# ---------------------------------------------------------------------------
+
+
 def find_html_files() -> List[str]:
-    files = glob.glob("*.html") + glob.glob("*.mhtml")
-    print(f"Found files: {files}")
-    return sorted(files)
+    """Find HTML and MHTML files in the current directory."""
+    files = glob.glob("*.html") + glob.glob("*.htm")
+    files += glob.glob("*.mhtml") + glob.glob("*.mht")
+
+    files = sorted(set(files), key=natural_sort_key)
+
+    print(f"Found {len(files)} supported input file(s):")
+
+    for filepath in files:
+        print(f"  - {filepath}")
+
+    return files
 
 
 # ---------------------------------------------------------------------------
-# Entry point
+# Main program
 # ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
-    print("=" * 60)
-    print("ExamTopics / Udemy to Anki Converter - Multi-File Edition")
-    print("=" * 60)
+
+def main() -> None:
+    print("=" * 70)
+    print("ExamTopics / Udemy to Anki Converter")
+    print("=" * 70)
 
     html_files = find_html_files()
 
     if not html_files:
-        print(f"\nNo HTML or MHTML files found!")
-        print("\nINSTRUCTIONS:")
-        print("=" * 60)
-        print("Supported formats:")
-        print("  - ExamTopics: save the page after revealing correct answers")
-        print("  - Udemy:      save the practice-test results page")
-        print("\nSupported file extensions: .html, .mhtml")
-        print("\n1. Save your HTML/MHTML files into the same folder as this script")
-        print("2. Run the script -- the format is detected automatically")
-        print("\nOR specify files manually in the script:")
-        print('  html_files = ["file1.html", "file2.mhtml"]')
-        print("=" * 60)
+        print("\nNo HTML or MHTML files found.")
+        print("\nPlace your saved files in the same directory as this script.")
+        print("Supported extensions: .html, .htm, .mhtml, .mht")
+        return
 
-    else:
-        print(f"\nFound {len(html_files)} file(s):")
-        for f in html_files:
-            print(f"  - {f}")
+    questions = scrape_from_files(html_files)
 
-        questions = scrape_from_files(html_files)
+    if not questions:
+        print("\nNo questions were extracted.")
+        print("\nTroubleshooting:")
+        print(
+            "  - ExamTopics: save the page after revealing answers"
+        )
+        print(
+            "  - Udemy: save the completed practice-test results page"
+        )
+        print(
+            "  - Confirm that the file contains question cards"
+        )
+        return
 
-        if questions:
-            preview_questions(questions, count=3)
-            create_anki_csv(questions, "snowpro_architect.csv")
-            export_summary(questions, "questions_summary.txt")
+    validate_questions(questions)
+    preview_questions(questions, count=3)
 
-            print("\n" + "=" * 60)
-            print("NEXT STEPS")
-            print("=" * 60)
-            print("1. Review questions_summary.txt to verify extraction")
-            print("2. Open Anki")
-            print("3. File -> Import -> snowpro_architect.csv")
-            print("4. Settings:")
-            print("   - Field separator: Comma")
-            print("   - Note type: AllInOne (Multiple Choice for Anki)")
-            print("5. Map fields:")
-            print("   - Field  1 -> Question")
-            print("   - Field  2 -> QType")
-            print("   - Field  3 -> Answers")
-            for i in range(1, MAX_ANSWERS + 1):
-                print(f"   - Field {3+i:2d} -> Q_{i}")
-            for i in range(1, MAX_ANSWERS + 1):
-                print(f"   - Field {15+i:2d} -> E_{i}")
-            print(f"   - Field {16+MAX_ANSWERS:2d} -> Explanation")
-            print(f"   - Field {17+MAX_ANSWERS:2d} -> Tags")
-            print("\nNote: Questions with [SELECT N] require multiple answers")
-            print("=" * 60)
+    create_anki_csv(
+        questions,
+        DEFAULT_OUTPUT_CSV,
+    )
 
-        else:
-            print("\nNo questions extracted from any file!")
-            print("\nTroubleshooting:")
-            print("  ExamTopics: make sure answers are revealed before saving")
-            print("  Udemy: save the results page after completing the quiz")
+    export_summary(
+        questions,
+        DEFAULT_OUTPUT_SUMMARY,
+    )
+
+    print("\nNext steps:")
+    print(f"  1. Review {DEFAULT_OUTPUT_SUMMARY}")
+    print(f"  2. Import {DEFAULT_OUTPUT_CSV} into Anki")
+    print("  3. Select comma as the field separator")
+    print("  4. Map the fields to your AllInOne note type")
+    print(
+        "  5. Use QType 1 for multiple-answer and "
+        "QType 2 for single-answer questions"
+    )
+
+
+if __name__ == "__main__":
+    main()
